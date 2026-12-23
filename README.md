@@ -19,10 +19,10 @@ tar -xzf memsplit.tar.gz
 ./memsplit/install.sh
 ```
 
-Or download it with the GitHub CLI, which also works while this repository is private:
+Or download it from the terminal:
 
 ```bash
-gh release download --repo droosma/memsplit --pattern memsplit.tar.gz
+curl -fLO https://github.com/droosma/memsplit/releases/latest/download/memsplit.tar.gz
 ```
 
 ## Update
