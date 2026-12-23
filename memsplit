@@ -2,7 +2,7 @@
 # Switch how the 128 GB is split between the GPU, Ubuntu (WSL) and Windows. See: memsplit help
 set -euo pipefail
 
-VERSION=0.1.0
+VERSION=0.1.1
 REPO=droosma/memsplit
 
 # Defaults. Change them in ~/.config/memsplit/config, which updates leave alone.

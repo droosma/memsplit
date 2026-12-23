@@ -6,7 +6,7 @@ Divide the memory of an NVIDIA RTX Spark (N1X) laptop between the GPU, Ubuntu (W
 
 The GPU size is the same firmware setting as the slider in the NVIDIA app. The Ubuntu size is the `memory=` line in `.wslconfig`. Both take effect after a Windows restart.
 
-**Not tested yet:** version 0.1.0 has not written the GPU size on a real machine. Run `memsplit check` before your first switch: it only reads the setting, and should show the size you have now. If a switch goes wrong, the slider in the NVIDIA app changes the same setting.
+Tested on one machine: a Surface Laptop Ultra with 128 GB, going from 64 to 8 GB for the GPU. Run `memsplit check` before your first switch: it only reads the setting, and should show the size you have now. If a switch goes wrong, the slider in the NVIDIA app changes the same setting.
 
 ## Install
 
