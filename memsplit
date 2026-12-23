@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# Switch how the 128 GB is split between the GPU, Ubuntu (WSL) and Windows. See: memsplit help
+set -euo pipefail
+
+VERSION=0.1.0
+REPO=droosma/memsplit
+
+# Defaults. Change them in ~/.config/memsplit/config, which updates leave alone.
+# name: GPU GB, Ubuntu GB. Windows gets the rest (about 126 GB is usable in total).
+# nobasalt also turns the Basalt service off: a small GPU share for the desktop, the rest is RAM.
+declare -A PRESETS=([gpu]="88 24" [balanced]="64 28" [ubuntu]="48 44" [nobasalt]="8 88")
+ORDER=(gpu balanced ubuntu nobasalt)
+
+USABLE=126        # GB left after what the hardware itself keeps
+MIN_WINDOWS=10    # refuse to leave Windows less than this
+GPU_MIN=4 GPU_MAX=96
+
+# Model names come from Basalt's config; their GPU size from what Basalt logged when it loaded them.
+BASALT_CONFIG=$HOME/apps/basalt-config.json
+MODEL_ROOM=12     # GB on top of the weights: engine and display (~3), Basalt's reserve (2), conversations (~7)
+MODEL_WINDOWS=34  # GB for Windows in a model split; Ubuntu gets the rest
+WINHOME=          # your Windows user folder; the installer fills it in
+
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/memsplit/config
+# shellcheck source=/dev/null
+[[ ! -f $CONFIG ]] || source "$CONFIG"
+
+# The MEMSPLIT_ variables are for the tests.
+WINROOT=${MEMSPLIT_WINROOT:-/mnt/c}
+NVIDIA_SMI=${MEMSPLIT_NVIDIA_SMI:-/usr/lib/wsl/lib/nvidia-smi}
+SYS32=$WINROOT/Windows/System32
+POWERSHELL=$SYS32/WindowsPowerShell/v1.0/powershell.exe
+if [[ -z $WINHOME ]]; then
+    WINHOME=$(cd "$WINROOT" && "$SYS32/cmd.exe" /d /c 'echo %USERPROFILE%' 2>/dev/null </dev/null | tr -d '\r') || WINHOME=
+    [[ -z $WINHOME ]] || WINHOME=$(wslpath -u "$WINHOME")
+fi
+WSLCONFIG=$WINHOME/.wslconfig
+FWDIR=$WINHOME/AppData/Local/memsplit
+
+die() { echo "memsplit: $*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+Usage:
+  memsplit ui                   pick a split in a full-screen interface
+  memsplit                      show the current split and the presets
+  memsplit PRESET [--reboot]    switch to a preset: ${ORDER[*]}
+  memsplit MODEL [--reboot]     size the GPU for one of your Basalt models, e.g. memsplit mistral5
+  memsplit GPU UBUNTU [--reboot]
+                                custom split in whole GB, e.g. memsplit 72 26
+  memsplit basalt off|on        stop or start Basalt only, now and at startup; no restart
+  memsplit check                read the exact setting from the firmware
+  memsplit json                 the current state, for scripts
+  memsplit update [--check]     install the newest release, or only look for one
+  memsplit version              show the version
+  --basalt=off|on               with a custom split: also turn Basalt off or on
+  --no-reboot                   do not ask to restart
+  --dry-run                     show what would change, change nothing
+
+nobasalt turns Basalt off as well; choosing a model turns it back on. The other
+splits leave Basalt as it is.
+
+Without --reboot it asks whether to restart. A change needs a restart, and
+Windows shows an administrator prompt because the GPU size is a firmware setting.
+
+Presets and other settings: $CONFIG
+EOF
+}
+
+wsl_limit() { sed -nE 's/^memory=([0-9]+)GB[[:space:]]*$/\1/p' "$WSLCONFIG" | head -1; }
+
+gpu_now() { # whole GB the GPU has this boot, empty when unknown
+    "$NVIDIA_SMI" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null |
+        awk 'NR==1 && $1 > 0 {printf "%d", $1/1024 + 0.5}' || true
+}
+
+# The GPU size asked for last, when that is not what is running now.
+pending_gpu() {
+    local want
+    want=$(cat "$FWDIR/requested" 2>/dev/null) || return 0
+    [[ $want == "$(gpu_now)" ]] || echo "$want"
+}
+
+# The Ubuntu limit in .wslconfig, when Ubuntu is not running with it yet. The kernel keeps a few percent.
+pending_ubuntu() {
+    free -m | awk -v want="$(wsl_limit)" '/^Mem:/ && want > 0 {d = $2/1024/want; if (d < 0.9 || d > 1.02) print want}'
+}
+
+# One line per Basalt model: alias, file name, weights in GB, measured|estimate, GPU GB, Ubuntu GB.
+models() {
+    [[ -f $BASALT_CONFIG ]] || return 0
+    { journalctl -u basalt --no-pager -o cat -g '^\[server\] (loading|swap|placed) ' 2>/dev/null || true; } |
+        python3 -c '
+import glob, json, math, os, re, sys
+path, room, windows, usable, gpu_max = sys.argv[1], *map(int, sys.argv[2:])
+text = re.sub(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*", lambda m: m[1] or "", open(path).read())
+cfg = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+entries = [(m.get("alias") or os.path.basename(m["model"]).removesuffix(".basalt"), m["model"]) for m in cfg["models"]]
+known, seen, cur = {a for a, _ in entries}, {}, None
+for line in sys.stdin:
+    if m := re.search(r"\] swap \S+ -> (\S+)", line) or re.search(r"\] loading (\S+) \(", line):
+        cur = m[1]
+    elif (m := re.search(r"\] placed +cuda0 ([\d.]+)GiB", line)) and cur in known:
+        # The largest seen: a load on a too small GPU places only a part.
+        seen[cur] = max(seen.get(cur, 0), float(m[1]))
+for alias, file in entries:
+    size, how = seen.get(alias), "measured"
+    if not size:
+        if not os.path.exists(file): continue
+        size, how = os.path.getsize(file) / 2**30, "estimate"
+    gpu = min(math.ceil((size + room) / 4) * 4, gpu_max)
+    ubuntu = max(min(usable - gpu - windows, 64), min(24, usable - gpu - 10))
+    print(alias, os.path.basename(file), "%.1f" % size, how, gpu, ubuntu, sep="\t")
+' "$BASALT_CONFIG" "$MODEL_ROOM" "$MODEL_WINDOWS" "$USABLE" "$GPU_MAX"
+}
+
+# find_model NAME: the line of the model that NAME means. mistral5, mistral-5-nano and mistral5nano all work.
+find_model() {
+    models | python3 -c '
+import re, sys
+norm = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+want, rows = norm(sys.argv[1]), [l.rstrip("\n") for l in sys.stdin]
+exact = [l for l in rows if norm(l.split("\t")[0]) == want]
+hits = exact or [l for l in rows if want and any(norm(f).startswith(want) for f in l.split("\t")[:2])]
+if len(hits) != 1: sys.exit(1)
+print(hits[0])' "$1"
+}
+
+basalt_enabled() { systemctl is-enabled --quiet basalt 2>/dev/null; }
+basalt_running() { systemctl is-active --quiet basalt 2>/dev/null; }
+
+# Ask for the Ubuntu password before anything changes.
+need_sudo() {
+    sudo -n true 2>/dev/null && return
+    echo "Turning Basalt on or off needs your Ubuntu password." >&2
+    sudo -v || die "no sudo rights, so nothing was changed"
+}
+
+basalt_off() {
+    if ! basalt_enabled && ! basalt_running; then echo "Basalt is already off."; return; fi
+    sudo systemctl disable --now --quiet basalt || die "could not stop Basalt"
+    echo "Basalt is off, also after a restart. Requests to the local models fail until you turn it on."
+}
+
+basalt_on() { # basalt_on now|boot
+    if [[ $1 == now ]]; then
+        sudo systemctl enable --now --quiet basalt || die "could not start Basalt"
+        echo "Basalt is on. It loads a model at the first request."
+    else
+        sudo systemctl enable --quiet basalt || die "could not turn Basalt on"
+        echo "Basalt starts again after the restart."
+    fi
+}
+
+basalt_command() {
+    local fits
+    case ${1:-} in
+        off)
+            if ((DRY)); then echo "Would stop Basalt and keep it off."; return; fi
+            need_sudo
+            basalt_off ;;
+        on)
+            fits=$(models | awk -F'\t' -v now="$(gpu_now)" 'now >= $5 {print $1}' | paste -sd' ')
+            [[ -n $fits ]] || echo "Note: no model fits in the current GPU size. Use memsplit MODEL to change both."
+            if ((DRY)); then echo "Would start Basalt and keep it on."; return; fi
+            need_sudo
+            basalt_on now ;;
+        *) die "use: memsplit basalt off|on" ;;
+    esac
+}
+
+show() {
+    local gpu now pending
+    gpu=$("$NVIDIA_SMI" --query-gpu=memory.total,memory.used --format=csv,noheader,nounits 2>/dev/null |
+        awk -F', *' 'NR==1 {printf "%.1f GB, %.1f GB in use", $1/1024, $2/1024}') || true
+    echo "Now running"
+    echo "  GPU      ${gpu:-unknown}"
+    free -m | awk '/^Mem:/ {printf "  Ubuntu   %.1f GB, %.1f GB available\n", $2/1024, $7/1024}'
+    if basalt_running; then echo "  Basalt   on"; else echo "  Basalt   off"; fi
+    echo "  .wslconfig limit for Ubuntu: $(wsl_limit) GB (a bit less shows up inside Ubuntu)"
+    echo
+    echo "Presets (GB)     GPU  Ubuntu  Windows"
+    local n g u
+    for n in "${ORDER[@]}"; do
+        read -r g u <<<"${PRESETS[$n]}"
+        printf '  %-12s %5d %7d %8d\n' "$n" "$g" "$u" $((USABLE - g - u))
+    done
+
+    local rows alias file size how fits
+    rows=$(models) || rows=""
+    if [[ -n $rows ]]; then
+        now=$(gpu_now)
+        echo
+        echo "Models (GB)      GPU  Ubuntu  Windows   weights on GPU    fits now"
+        while IFS=$'\t' read -r alias file size how g u; do
+            fits=no
+            ((${now:-0} >= g)) && fits=yes
+            printf '  %-12s %5d %7d %8d   %5s %-10s  %s\n' "$alias" "$g" "$u" $((USABLE - g - u)) "$size" "($how)" "$fits"
+        done <<<"$rows"
+    fi
+    pending=$(pending_gpu)
+    [[ -z $pending ]] || printf '\nWaiting for a restart: GPU %s GB\n' "$pending"
+    pending=$(pending_ubuntu)
+    [[ -z $pending ]] || printf '\nWaiting for a restart: Ubuntu %s GB\n' "$pending"
+}
+
+# firmware get|set [MiB]: runs the helper as administrator and prints its JSON result.
+firmware() {
+    local out=$FWDIR/result.json win rc=0
+    [[ -f $FWDIR/firmware.ps1 ]] || die "missing $FWDIR/firmware.ps1"
+    rm -f "$out"
+    win=$(wslpath -w "$FWDIR")
+    echo "Approve the Windows administrator prompt (it may be behind this window)..." >&2
+    (cd "$WINROOT" && "$POWERSHELL" -NoProfile -Command "
+        try { \$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"$win\\firmware.ps1\" -Action $1 -SizeMiB ${2:-0} -ResultFile \"$win\\result.json\"'; exit \$p.ExitCode }
+        catch { exit 5 }") >/dev/null </dev/null || rc=$?
+    [[ -f $out ]] || die "the administrator prompt was declined or failed (code $rc). The GPU size was not changed."
+    if grep -q '"error"' "$out"; then
+        die "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["error"])' "$out")"
+    fi
+    cat "$out"
+}
+
+print_firmware() {
+    python3 -c '
+import json, sys
+r = json.loads(sys.stdin.read().lstrip("\ufeff"))
+g = lambda k: "%g GB" % (r[k] / 1024)
+names = ["default", "applied", "adjusted by firmware", "policy unavailable", "secure range unavailable", "hardware config failed"]
+c = r["statusCode"]
+status = names[c] if c < len(names) else c
+print("GPU size this boot: %s (%s)" % (g("appliedMiB"), status))
+print("GPU size next boot: " + g("storedMiB"))
+print("Allowed: %s to %s in steps of %d MB, factory default %s" % (g("minMiB"), g("maxMiB"), r["stepMiB"], g("defaultMiB")))'
+}
+
+set_wsl_limit() {
+    local tmp
+    tmp=$(mktemp)
+    sed -E "s/^memory=[0-9]+GB[[:space:]]*\$/memory=$1GB/" "$WSLCONFIG" >"$tmp"
+    if ! grep -qx "memory=$1GB" "$tmp"; then rm -f "$tmp"; return 1; fi
+    cp "$WSLCONFIG" "$WSLCONFIG.memsplit-backup" && cat "$tmp" >"$WSLCONFIG"
+    rm -f "$tmp"
+    [[ $(wsl_limit) == "$1" ]]
+}
+
+apply() {
+    local gpu=$1 ubuntu=$2 basalt=${3:-keep} windows answer pending gpu_same=0
+    windows=$((USABLE - gpu - ubuntu))
+    ((gpu >= GPU_MIN && gpu <= GPU_MAX)) || die "GPU must be between $GPU_MIN and $GPU_MAX GB"
+    ((ubuntu >= 8)) || die "give Ubuntu at least 8 GB"
+    ((windows >= MIN_WINDOWS)) || die "GPU $gpu + Ubuntu $ubuntu leaves $windows GB for Windows; the minimum is $MIN_WINDOWS"
+    [[ -n $(wsl_limit) ]] || die "no 'memory=<number>GB' line in $WSLCONFIG"
+
+    echo "New split: GPU $gpu GB, Ubuntu $ubuntu GB, Windows about $windows GB"
+    ((gpu > GPU_MIN && gpu < GPU_MAX)) || echo "Note: NVIDIA warns that the minimum or maximum GPU size may cause instability."
+    pending=$(pending_gpu)
+    [[ -n $pending || $(gpu_now) != "$gpu" ]] || gpu_same=1
+    # Only touch the service when that changes something.
+    case $basalt in
+        off) echo "Basalt: off"; basalt_enabled || basalt_running || basalt=keep ;;
+        on) if basalt_enabled && basalt_running; then basalt=keep; else echo "Basalt: on"; fi ;;
+    esac
+    if ((gpu_same)) && [[ $(wsl_limit) == "$ubuntu" && -z $(pending_ubuntu) ]]; then
+        echo "This is already your split, so no restart is needed."
+        ((DRY)) && return
+        [[ $basalt == keep ]] || need_sudo
+        [[ $basalt != off ]] || basalt_off
+        [[ $basalt != on ]] || basalt_on now
+        return
+    fi
+    if ((DRY)); then echo "Dry run: nothing changed."; return; fi
+    [[ $basalt == keep ]] || need_sudo
+
+    # Firmware first: if the prompt is declined, nothing has changed.
+    if ((!gpu_same)); then
+        firmware set $((gpu * 1024)) >/dev/null
+        echo "$gpu" >"$FWDIR/requested"
+    fi
+    set_wsl_limit "$ubuntu" || die "the GPU size is set, but $WSLCONFIG could not be updated. Set memory=${ubuntu}GB there before you reboot."
+    [[ $basalt != off ]] || basalt_off
+    [[ $basalt != on ]] || basalt_on boot
+    echo "Saved. The split takes effect after a Windows restart (restarting only WSL is not enough)."
+
+    if ((!REBOOT)); then
+        [[ -t 0 && $ASK == 1 ]] || return 0
+        read -rp "Restart Windows now? This stops everything in Windows and Ubuntu [y/N] " answer
+        [[ $answer == [yY]* ]] || { echo "Not restarting. The new split applies at the next restart."; return; }
+    fi
+    (cd "$WINROOT" && "$SYS32/shutdown.exe" /r /t 30)
+    echo "Restarting in 30 seconds. Save your work, or cancel with: $SYS32/shutdown.exe /a"
+}
+
+# --- updates
+
+# gh also reads a private repository; without a GitHub login a plain download works when it is public.
+use_gh() { command -v gh >/dev/null && gh auth token --hostname github.com >/dev/null 2>&1; }
+
+latest_version() {
+    if use_gh; then
+        gh release view --repo "$REPO" --json tagName --jq .tagName
+    else
+        curl -fsSL --max-time 20 "https://api.github.com/repos/$REPO/releases/latest" |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])'
+    fi 2>/dev/null
+}
+
+download() { # download TAG DIR: the archive and its checksum
+    local file
+    if use_gh; then
+        gh release download "$1" --repo "$REPO" --dir "$2" --pattern 'memsplit.tar.gz*'
+    else
+        for file in memsplit.tar.gz memsplit.tar.gz.sha256; do
+            curl -fsSL --max-time 120 -o "$2/$file" "https://github.com/$REPO/releases/download/$1/$file" || return
+        done
+    fi
+}
+
+update() {
+    local tag latest tmp
+    tag=$(latest_version) || die "could not find the newest release of $REPO. If the repository is private, log in first with: gh auth login"
+    latest=${tag#v}
+    [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unexpected release name '$tag'"
+    if [[ $(printf '%s\n' "$VERSION" "$latest" | sort -V | tail -1) == "$VERSION" ]]; then
+        echo "memsplit $VERSION is up to date."
+        return
+    fi
+    if ((CHECK)); then echo "memsplit $latest is available, you have $VERSION. Install it with: memsplit update"; return; fi
+    tmp=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    echo "Updating memsplit $VERSION to $latest..."
+    download "$tag" "$tmp" || die "the download failed. Nothing was changed."
+    (cd "$tmp" && sha256sum --check --quiet memsplit.tar.gz.sha256) || die "the download is damaged. Nothing was changed."
+    tar -xzf "$tmp/memsplit.tar.gz" -C "$tmp" --no-same-owner
+    bash "$tmp/memsplit/install.sh"
+}
+
+# Everything the full-screen interface needs, as JSON.
+json() {
+    local n
+    {
+        echo "version $VERSION"; echo "usable $USABLE"; echo "min_windows $MIN_WINDOWS"; echo "gpu_min $GPU_MIN"; echo "gpu_max $GPU_MAX"
+        "$NVIDIA_SMI" --query-gpu=memory.total,memory.used --format=csv,noheader,nounits 2>/dev/null |
+            awk -F', *' 'NR==1 {print "gpu_total_mib " $1; print "gpu_used_mib " $2}' || true
+        free -m | awk '/^Mem:/ {print "ubuntu_total_mib " $2; print "ubuntu_available_mib " $7}'
+        echo "gpu $(gpu_now)"; echo "ubuntu $(wsl_limit)"
+        echo "pending_gpu $(pending_gpu)"; echo "pending_ubuntu $(pending_ubuntu)"
+        if basalt_running; then echo "basalt_running 1"; else echo "basalt_running 0"; fi
+        if basalt_enabled; then echo "basalt_enabled 1"; else echo "basalt_enabled 0"; fi
+        for n in "${ORDER[@]}"; do echo "preset $n ${PRESETS[$n]}"; done
+        models | sed 's/^/model\t/'
+    } | python3 -c '
+import json, sys
+out = {"presets": [], "models": []}
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if line.startswith("model\t"):
+        _, name, file, size, how, gpu, ubuntu = line.split("\t")
+        out["models"].append(dict(name=name, file=file, weights=float(size), measured=how == "measured", gpu=int(gpu), ubuntu=int(ubuntu)))
+    elif line.startswith("preset "):
+        _, name, gpu, ubuntu = line.split()
+        out["presets"].append(dict(name=name, gpu=int(gpu), ubuntu=int(ubuntu)))
+    elif line.startswith("version "):
+        out["version"] = line.split()[1]
+    else:
+        key, _, value = line.partition(" ")
+        out[key] = int(value) if value else None
+print(json.dumps(out))'
+}
+
+DRY=0 REBOOT=0 ASK=1 CHECK=0 BASALT=keep args=()
+for a in "$@"; do
+    case $a in
+        --dry-run) DRY=1 ;;
+        --reboot) REBOOT=1 ;;
+        --no-reboot) ASK=0 ;;
+        --check) CHECK=1 ;;
+        --version) echo "memsplit $VERSION"; exit ;;
+        --basalt=off | --basalt=on) BASALT=${a#*=} ;;
+        -h | --help | help) usage; exit ;;
+        -*) die "unknown option $a (see memsplit help)" ;;
+        *) args+=("$a") ;;
+    esac
+done
+
+case ${args[0]:-} in
+    version) echo "memsplit $VERSION"; exit ;;
+    update) update; exit ;;
+esac
+[[ -n $WINHOME && -d $WINHOME ]] || die "could not find your Windows user folder. Set WINHOME=/mnt/c/Users/<name> in $CONFIG"
+
+case ${#args[@]} in
+    0) show ;;
+    1)
+        if [[ ${args[0]} == ui ]]; then
+            exec uv run --quiet --script "$HOME/.local/share/memsplit/tui.py"
+        elif [[ ${args[0]} == json ]]; then
+            json
+        elif [[ ${args[0]} == basalt ]]; then
+            basalt_command
+        elif [[ ${args[0]} == check ]]; then
+            result=$(firmware get)
+            print_firmware <<<"$result"
+        elif [[ -n ${PRESETS[${args[0]}]:-} ]]; then
+            read -r g u <<<"${PRESETS[${args[0]}]}"
+            if [[ ${args[0]} == nobasalt ]]; then apply "$g" "$u" off; else apply "$g" "$u"; fi
+        elif row=$(find_model "${args[0]}"); then
+            IFS=$'\t' read -r alias file size how g u <<<"$row"
+            echo "$alias ($file): $size GB of weights on the GPU ($how)"
+            now=$(gpu_now)
+            if ((${now:-0} > g)); then
+                echo "It already fits in the current $now GB. Switching only frees GPU memory for Ubuntu and Windows."
+            fi
+            apply "$g" "$u" on
+        else
+            die "'${args[0]}' is not one preset or model. Presets: ${ORDER[*]}. Models: $(models | cut -f1 | paste -sd' ')"
+        fi ;;
+    2)
+        if [[ ${args[0]} == basalt ]]; then basalt_command "${args[1]}"; exit; fi
+        [[ ${args[0]} =~ ^[1-9][0-9]{0,2}$ && ${args[1]} =~ ^[1-9][0-9]{0,2}$ ]] || die "give two whole numbers in GB, e.g. memsplit 72 26"
+        apply "${args[0]}" "${args[1]}" "$BASALT" ;;
+    *) usage; exit 2 ;;
+esac

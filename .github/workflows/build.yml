@@ -1,0 +1,39 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck memsplit install.sh build.sh tests/run.sh
+      - run: tests/run.sh
+      - run: pipx run uv run --script tests/test_tui.py
+
+  firmware:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File firmware.ps1 -Action selftest
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches VERSION in memsplit
+        run: test "v$(sed -nE 's/^VERSION=(.*)/\1/p' memsplit)" = "$GITHUB_REF_NAME"
+      - run: ./build.sh
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
