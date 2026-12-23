@@ -70,5 +70,5 @@ Also delete `%LOCALAPPDATA%\memsplit` in Windows. The split stays as you last se
 Change `VERSION` in `memsplit`, commit, and push a tag with the same number. GitHub Actions runs the tests and publishes the release.
 
 ```bash
-git tag v0.2.0 && git push origin main v0.2.0
+git tag -m v0.2.0 v0.2.0 && git push origin main v0.2.0
 ```
